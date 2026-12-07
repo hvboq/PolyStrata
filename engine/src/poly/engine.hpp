@@ -149,6 +149,7 @@ struct Options {
     std::string draft_vocab_file; ///< opt-in curated draft vocabulary file (raw little-endian int32 token IDs, e.g.
                                   ///< terminal/data/draft_vocab.bin; qwen4exp); empty = off (byte-identical default)
     bool draft_head_q4 = false;   ///< opt-in 4-bit (Q4_0) draft LM head copy (qwen4exp, CUDA/HIP; target head untouched)
+    std::string output_lora;     ///< Qwen4: optional GGUF LoRA for output.weight
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
@@ -898,6 +899,7 @@ protected:
     bool input(int32_t token, int64_t row, float* dst) const;
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
+    void project_output(const Dev& head, const float* x, float* y, int n, const void* xq = nullptr);
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
@@ -1280,6 +1282,9 @@ protected:
 
     std::vector<Layer> layers_;   ///< the model's, and after them the draft block
     Dev out_norm_, output_;
+    Dev lora_a_, lora_b_;
+    float lora_scale_ = 1.f;
+    float *lora_hidden_ = nullptr, *lora_logits_ = nullptr;
     bool draft_ = false;
     bool block_layer_ = false;    ///< what guesses ahead is a block after the model's layers (layers_' last)
     bool block_guess_ = false;    ///< the model guesses a window's tokens itself, in a block (block_mask())

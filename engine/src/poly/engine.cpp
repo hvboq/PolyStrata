@@ -13,6 +13,7 @@
 #include "flint.hpp"
 #include "inkling2.hpp" // its kernels: inkling2.cu, and metal/src/poly/inkling.cpp on Metal
 #include "qwen4.hpp"
+#include "output_lora.hpp"
 #include "qwen4_loop.hpp"    // its kernels: qwen4.cu, and metal/src/poly/qwen4.cpp on Metal
 #if !defined(STRATA_GPU_METAL)
 #include "laguna.hpp"   // CUDA and HIP: its YaRN turn and softplus gate have no Metal kernels yet
@@ -2671,6 +2672,11 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         throw std::runtime_error("--loopcd-hidden must be between 0 and 1");
     if ((!o.loop_adapter.empty() || o.loop_passes > 0 || !o.loopcd_ref.empty()) && !qwen4)
         throw std::runtime_error("--loop-adapter, --loop-passes and --loopcd-ref are Qwen4's (qwen4exp); this is a '" + name + "' model");
+    if (!o.output_lora.empty()) {
+        if (!qwen4) throw std::runtime_error("--lora requires a Qwen4 (qwen4exp) model");
+        if (o.draft && o.window != 1 && !o.draft_model.empty())
+            throw std::runtime_error("--lora with an external draft model requires --no-draft");
+    }
     if (o.loop_passes < 0)
         throw std::runtime_error("--loop-passes must be >= 1");
     if ((o.loop_passes > 0 || !o.loopcd_ref.empty()) && o.loop_adapter.empty())
@@ -4418,6 +4424,24 @@ void Engine::load(const Options& o) {
     tok_type_ = te->type;
     tok_embd_ = gg_->data(*te);
 
+    if (hi_ == n_layer_ && !opt_.output_lora.empty()) {
+        if (!gg_->find("output.weight")) throw std::runtime_error("--lora needs a model with output.weight");
+        const auto lora = load_output_lora(opt_.output_lora, n_embd_, n_vocab_);
+        const auto upload_factor = [&](const std::vector<float>& values, int in, int out) {
+            const size_t bytes = values.size() * sizeof(float);
+            Dev factor{dmalloc(bytes, "output LoRA weights"), kTypeF32, in, out};
+            ck(cudaMemcpy(factor.p, values.data(), bytes, cudaMemcpyHostToDevice), "output LoRA weights");
+            return factor;
+        };
+        lora_a_ = upload_factor(lora.a, n_embd_, lora.rank);
+        lora_b_ = upload_factor(lora.b, lora.rank, n_vocab_);
+        lora_scale_ = lora.scale;
+        lora_hidden_ = (float*) dmalloc((size_t) lora.rank * sizeof(float), "output LoRA rank");
+        lora_logits_ = (float*) dmalloc((size_t) n_vocab_ * sizeof(float), "output LoRA logits");
+        std::fprintf(stderr, "strata-poly: output LoRA rank %d, scale %g: %s\n",
+                     lora.rank, lora_scale_, opt_.output_lora.c_str());
+    }
+
     // twice: the first pass adds up the arena, the second fills it
     for (int pass = 0; pass < 2; ++pass) {
         const int n_all = n_layer_ + (block_layer_ ? 1 : 0);
@@ -5876,6 +5900,19 @@ void Engine::dbg(const char* name, int il, const float* dev, int n) {
 void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x) {
     lin_raw(w, x, y, n, xq, rows_per_x, false);
     if (w.scale != 1.0f) axpy(y, w.scale, y, n * w.n_out, false, st_);
+}
+
+void Engine::project_output(const Dev& head, const float* x, float* y, int n, const void* xq) {
+    lin(head, x, y, n, xq);
+    if (!lora_a_.p || lora_scale_ == 0.f) return;
+    // The standard MTP draft head uses a prefix of the output vocabulary.
+    Dev b = lora_b_;
+    b.n_out = head.n_out;
+    for (int row = 0; row < n; ++row) {
+        lin(lora_a_, x + (size_t) row * n_embd_, lora_hidden_, 1);
+        lin(b, lora_hidden_, lora_logits_, 1);
+        axpy(lora_logits_, lora_scale_, y + (size_t) row * b.n_out, b.n_out, true, st_);
+    }
 }
 
 void Engine::lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x) {
@@ -10392,7 +10429,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     const auto logits_rows = [&](int r0, int m) {
         float* lg = wlogits_ + (size_t) r0 * n_vocab_;
         output_rows(0, m, xn_);
-        lin(output_, xn_, lg, m);
+        project_output(output_, xn_, lg, m);
         finish_logits(lg, m);
         if (picks) {
             likeliest_rows(lg, n_vocab_, m, d_picks_ + r0, st_);
@@ -10840,7 +10877,7 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
     rms_norm(x, fp(d_head_), step_h_, n_embd_, n, rms_eps_, st_);
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
-    lin(head, step_h_, wlogits_, n);
+    project_output(head, step_h_, wlogits_, n);
     finish_logits(wlogits_, n);
     for (int r = 0; r < n; ++r) likeliest(wlogits_ + (size_t) r * head.n_out, head.n_out, out + r, st_);
 }
@@ -10985,7 +11022,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             output_rows(n - m, m, h);
             dbg("out_norm", n_layer_, h, n_embd_);
             if (!want_logits) return;
-            lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1);
+            project_output(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1);
             finish_logits(logits_, 1);
             if (picks) {   // the lowest id of the largest score, as most_likely() picks it
                 likeliest(logits_, n_vocab_, d_picks_, st_);
@@ -11042,7 +11079,7 @@ void Engine::eval_all_logits(const int32_t* tokens, int n,
     const int slice_cap = std::max(1, std::min(wlogits_rows_, 32));
     for (int off = 0; off < n; off += slice_cap) {
         const int m = std::min(slice_cap, n - off);
-        lin(output_, h + (size_t) off * (size_t) n_embd_, wlogits_, m);
+        project_output(output_, h + (size_t) off * (size_t) n_embd_, wlogits_, m);
         finish_logits(wlogits_, m);
         ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) m * (size_t) n_vocab_ * sizeof(float),
                            cudaMemcpyDeviceToHost, cs(st_)),
@@ -11713,7 +11750,7 @@ void Engine::window(const int32_t* tokens, int t) {
     }
     float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
     output_rows(0, t, h);
-    lin(output_, h, wlogits_, t);
+    project_output(output_, h, wlogits_, t);
     finish_logits(wlogits_, t);
     if (picks) {
         likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
@@ -11865,7 +11902,7 @@ void Engine::draft_step(int32_t token, int i) {
     rms_norm(x, fp(d_head_), own, n_embd_, 1, rms_eps_, st_);
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
-    lin(head, own, logits_, 1);
+    project_output(head, own, logits_, 1);
     finish_logits(logits_, 1);
 }
 
@@ -11891,7 +11928,7 @@ void Engine::guess_block(int32_t token) {
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
     output_rows(1, n - 1, xn_);
-    lin(head, xn_, wlogits_, n - 1);
+    project_output(head, xn_, wlogits_, n - 1);
     finish_logits(wlogits_, n - 1);
     for (int r = 0; r < n - 1; ++r) likeliest(wlogits_ + (size_t) r * head.n_out, head.n_out, h_block_ + r, st_);
     sync_st("draft");

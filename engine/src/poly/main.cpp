@@ -2317,6 +2317,7 @@ void usage() {
                  "                         --no-loop-bf16 says the default (F32; the last one counts)\n"
                  "  --loopcd-hidden F      Inkling 2 & Looped Qwen4: optional LoopCD-Hidden extrapolation weight at loop exit\n"
                  "                         (0 to 1, default 0 = off; Inkling 2: STRATA_INK_LOOPCD_HIDDEN=F overrides it)\n"
+                 "  --lora PATH            Qwen4: apply a GGUF LoRA to output.weight\n"
                  "  --loop-adapter PATH    Qwen4 (opt-in): Looped Qwen4 pure-recurrence sidecar (dir with\n"
                  "                         loop_adapter_mlx.json + loop_adapter_mlx.safetensors, or .safetensors)\n"
                  "  --loop-passes N        Qwen4: override loop pass count T (alias --loop-depth N; 1 = stock T=1 control)\n"
@@ -2510,6 +2511,17 @@ int main(int argc, char** argv) {
             }
             o.loopcd_hidden = x;
             o.loopcd_set = true;
+        }
+        else if (a == "--lora") {
+            if (!o.output_lora.empty()) {
+                std::fprintf(stderr, "strata-poly: --lora takes one adapter\n");
+                return 2;
+            }
+            o.output_lora = val();
+            if (o.output_lora.empty()) {
+                std::fprintf(stderr, "strata-poly: --lora needs an adapter path\n");
+                return 2;
+            }
         }
         else if (a == "--loop-adapter") o.loop_adapter = val();
         else if (a == "--loop-passes" || a == "--loop-depth") o.loop_passes = std::atoi(val());

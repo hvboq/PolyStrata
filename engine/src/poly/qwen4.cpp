@@ -566,6 +566,10 @@ void Qwen4::validate_draft_head_options() {
     const char* env_dv = std::getenv("STRATA_POLY_DF2_VOCAB");
     const bool df2_vocab_env_on = (env_dv && *env_dv);
 
+    if (!opt_.output_lora.empty() && opt_.draft && opt_.window != 1 &&
+        (!draft_vocab_file_.empty() || draft_head_q4_ || h2_on))
+        throw std::runtime_error("--lora requires the standard Qwen4 draft head or --no-draft");
+
     if (!draft_vocab_file_.empty() && opt_.draft_vocab >= 0)
         throw std::runtime_error(
             "qwen4: --draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE cannot be combined with --draft-vocab");
@@ -3537,7 +3541,7 @@ void Qwen4::draft_step(int32_t token, int i) {
 #endif
     Dev head = output_;
     head.n_out = Engine::draft_rows();
-    lin(head, xn_, logits_, 1, xq_);
+    project_output(head, xn_, logits_, 1, xq_);
     finish_logits(logits_, 1);
 }
 
