@@ -87,6 +87,32 @@ class Catalogs(unittest.TestCase):
 
     def test_catalogs_are_complete(self):
         self.assertEqual(web_i18n.check(), [])
+        self.assertEqual(web_i18n.check(require_all=True), [])
+
+    def test_partial_non_english_catalog_is_allowed_and_validated(self):
+        en = {"a.plain": "Hello {name}", "b.extra": "Extra", "c.plural": {"one": "{n} item", "other": "{n} items"}}
+        self.assertEqual(web_i18n.check_catalog("zh", {"a.plain": "你好 {name}"}, en), [])
+        self.assertEqual(web_i18n.check_catalog("zh", {"c.plural": {"other": "{n} 项"}}, en), [])
+        # Strict mode and en.json still require every key
+        self.assertEqual(web_i18n.check_catalog("zh", {"a.plain": "你好 {name}"}, en, require_all=True),
+                         ["zh: missing 'b.extra'", "zh: missing 'c.plural'"])
+        self.assertEqual(web_i18n.check_catalog("en", {"a.plain": "Hello {name}"}, en),
+                         ["en: missing 'b.extra'", "en: missing 'c.plural'"])
+        # Partial catalogs still reject unknown keys, mismatched placeholders, invalid plural shapes, empty strings, non-dicts
+        self.assertTrue(web_i18n.check_catalog("zh", {"a.plain": "你好 {wrong}"}, en))
+        self.assertTrue(web_i18n.check_catalog("zh", {"unknown.key": "x"}, en))
+        self.assertTrue(web_i18n.check_catalog("zh", {"a.plain": ""}, en))
+        self.assertTrue(web_i18n.check_catalog("zh", {"c.plural": {"one": "{n}"}}, en))
+        self.assertTrue(web_i18n.check_catalog("zh", ["not", "an", "object"], en))
+
+    def test_coverage_reports_all_non_english_languages(self):
+        en = web_i18n.english()
+        cov = web_i18n.coverage(en)
+        self.assertEqual([code for code, _, _ in cov], [c for c in web_i18n.languages() if c != "en"])
+        for _, done, total in cov:
+            self.assertEqual(total, len(en))
+            self.assertGreaterEqual(done, 0)
+            self.assertLessEqual(done, total)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,9 @@
 """The web page's translations: read the English text out of serve/web, write locales/en.json, check the catalogs.
 
-    python tools/web_i18n.py            # check every catalog against the text in the code (exit 1 on a problem)
-    python tools/web_i18n.py --write    # also rewrite serve/web/locales/en.json from the code
+    python tools/web_i18n.py              # check catalogs (partial non-English catalogs allowed; exit 1 on errors)
+    python tools/web_i18n.py --strict     # require every non-English catalog to translate every key in en.json
+    python tools/web_i18n.py --coverage   # print translation coverage per language
+    python tools/web_i18n.py --write      # also rewrite serve/web/locales/en.json from the code
 
 The English text lives in the code (see serve/web/i18n.js):
     tr("key", "English text", vars)                          in serve/web/*.js
@@ -141,10 +143,13 @@ def placeholders(value) -> set:
     return {name for form in forms for name in PLACEHOLDER.findall(form)}
 
 
-def check_catalog(code: str, catalog: dict, en: dict) -> list:
+def check_catalog(code: str, catalog: dict, en: dict, *, require_all: bool = False) -> list:
+    if not isinstance(catalog, dict):
+        return [f"{code}: catalog must be a JSON object"]
     problems = []
-    for key in sorted(set(en) - set(catalog)):
-        problems.append(f"{code}: missing {key!r}")
+    if require_all or code == "en":
+        for key in sorted(set(en) - set(catalog)):
+            problems.append(f"{code}: missing {key!r}")
     for key in sorted(set(catalog) - set(en)):
         problems.append(f"{code}: {key!r} is not in the page (renamed or removed?)")
     for key, value in catalog.items():
@@ -159,9 +164,13 @@ def check_catalog(code: str, catalog: dict, en: dict) -> list:
                 problems.append(f"{code}: {key!r} is a plural here but not in the code")
         elif isinstance(en[key], dict):
             problems.append(f"{code}: {key!r} is a plain text here but a plural in the code")
+        all_strings = True
         for form, text in forms.items():
             if not isinstance(text, str) or not text.strip():
                 problems.append(f"{code}: {key!r} {form} is empty or not a string")
+                all_strings = False
+        if not all_strings:
+            continue
         if placeholders(value) != placeholders(en[key]) and not (
                 isinstance(value, dict) and isinstance(en[key], dict)
                 and all(placeholders(f) <= placeholders(en[key]) for f in value.values())):
@@ -169,7 +178,29 @@ def check_catalog(code: str, catalog: dict, en: dict) -> list:
     return problems
 
 
-def check(write: bool = False) -> list:
+def coverage(en: dict | None = None) -> list:
+    """Return [(code, translated_keys, total_keys), ...] for every non-English language in LANGUAGES."""
+    if en is None:
+        en = english()
+    total = len(en)
+    out = []
+    for code in languages():
+        if code == "en":
+            continue
+        f = LOCALES / f"{code}.json"
+        done = 0
+        if f.is_file():
+            try:
+                cat = json.loads(f.read_text(encoding="utf-8"))
+                if isinstance(cat, dict):
+                    done = len(set(cat) & set(en))
+            except (OSError, json.JSONDecodeError):
+                done = 0
+        out.append((code, done, total))
+    return out
+
+
+def check(write: bool = False, *, require_all: bool = False) -> list:
     en = english()
     if write:
         LOCALES.mkdir(exist_ok=True)
@@ -185,7 +216,12 @@ def check(write: bool = False) -> list:
         if not f.is_file():
             problems.append(f"{code}: serve/web/locales/{code}.json is missing")
             continue
-        problems += check_catalog(code, json.loads(f.read_text(encoding="utf-8")), en)
+        try:
+            cat = json.loads(f.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as e:
+            problems.append(f"{code}: invalid JSON: {e}")
+            continue
+        problems += check_catalog(code, cat, en, require_all=require_all)
     for f in sorted(LOCALES.glob("*.json")):
         if f.stem not in languages():
             problems.append(f"{f.name}: not in LANGUAGES of serve/web/i18n.js")
@@ -194,7 +230,11 @@ def check(write: bool = False) -> list:
 
 if __name__ == "__main__":
     try:
-        problems = check(write="--write" in sys.argv)
+        problems = check(write="--write" in sys.argv, require_all="--strict" in sys.argv)
+        if "--coverage" in sys.argv:
+            for code, done, total in coverage():
+                pct = (100.0 * done / total) if total else 100.0
+                print(f"web_i18n: {code}: {done}/{total} ({pct:.1f}%)")
     except Problem as e:
         print(f"web_i18n: {e}")
         sys.exit(1)
