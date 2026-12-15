@@ -1,4 +1,5 @@
 #include "strata/poly/vram_budget.hpp"
+#include "kv_vram_gate.hpp"
 #include "vram_physical.hpp"
 
 #include <cstdio>
@@ -774,6 +775,46 @@ void test_vpool_post_prompt_expert_cache_recovery_677() {
     CHECK(d_stale.grow_budget_bytes == 162 * MiB);
 }
 
+void test_low_vram_kv_hard_floor_pool_and_stale_dxgi_742() {
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = 256 * MiB;
+    cfg.grow_reserve_bytes = 512 * MiB;
+    cfg.wddm_floor_bytes = 256 * MiB;
+
+    VramPressureDecision dec{};
+    dec.effective_margin_bytes = 256 * MiB;
+    dec.can_cover_need = false;
+
+    // 1. `--vram-pool` already holds all 132 MiB required for KV growth (ext_more == 0):
+    //    must succeed even when DXGI/CUDA free margins are below the reserve floor (#742).
+    VramBudgetSnapshot s_pool{};
+    s_pool.dxgi_valid = true;
+    s_pool.dxgi_budget_bytes = 3380 * MiB;
+    s_pool.dxgi_usage_bytes = 3350 * MiB;
+    s_pool.cuda_free_bytes = 24 * MiB;
+    CHECK(can_cover_kv_hard_floor(cfg, s_pool, dec, /*ext_more=*/0));
+
+    // 2. Non-pool or external KV growth (88 MiB) right after shrink_cache() with stale WDDM DXGI usage:
+    //    crediting pending_dxgi_reclaim_bytes (3260 - 220 + 256 + 88 = 3384 > 3380 fails vs 3260 - 280 -> 2980 + 344 = 3324 <= 3380 passes).
+    VramBudgetSnapshot s_reclaim{};
+    s_reclaim.dxgi_valid = true;
+    s_reclaim.dxgi_budget_bytes = 3380 * MiB;
+    s_reclaim.dxgi_usage_bytes = 3260 * MiB;
+    s_reclaim.pending_dxgi_reclaim_bytes = 280 * MiB;
+    s_reclaim.cuda_free_bytes = 240 * MiB;
+    CHECK(can_cover_kv_hard_floor(cfg, s_reclaim, dec, /*ext_more=*/88 * MiB));
+
+    VramBudgetSnapshot s_no_credit = s_reclaim;
+    s_no_credit.pending_dxgi_reclaim_bytes = 0;
+    CHECK(!can_cover_kv_hard_floor(cfg, s_no_credit, dec, /*ext_more=*/88 * MiB));
+
+    // 3. Genuine physical CUDA shortage (< ext_more + 64 MiB) still fails safely.
+    VramBudgetSnapshot s_low_cuda = s_reclaim;
+    s_low_cuda.cuda_free_bytes = 100 * MiB;
+    CHECK(!can_cover_kv_hard_floor(cfg, s_low_cuda, dec, /*ext_more=*/88 * MiB));
+}
+
 }  // namespace
 
 int main() {
@@ -794,6 +835,7 @@ int main() {
     test_plan_vpool_resize_pre_unmap_and_bounded_reclaim();
     test_reclaimable_headroom_honors_grow_reserve_and_raw_dxgi();
     test_vpool_post_prompt_expert_cache_recovery_677();
+    test_low_vram_kv_hard_floor_pool_and_stale_dxgi_742();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

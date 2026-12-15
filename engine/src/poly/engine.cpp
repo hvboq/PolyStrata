@@ -8,6 +8,7 @@
 #include "q4k_quant.hpp"
 #include "stage_copy.hpp"
 #include "win_direct_io.hpp"
+#include "kv_vram_gate.hpp"
 #include "vram_physical.hpp"
 
 #include "deepseek4.hpp"
@@ -2185,18 +2186,10 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
             pool_bytes_total() + (more > vpool_bytes() ? more - vpool_bytes() : 0) > up_to(stage_pool_bytes_, pg_))
             return false;
 #endif
-        if (!dec.can_cover_need) {
-            const size_t from_vpool = std::min(vpool_bytes(), more);
-            const size_t ext_more = more - from_vpool;
-            const uint64_t hard_floor = std::min<uint64_t>(dec.effective_margin_bytes, uint64_t(256) << 20);
-            if (!cfg.ignore_dxgi_budget && snap.dxgi_valid &&
-                vram_saturating_add(snap.dxgi_usage_bytes, vram_saturating_add(hard_floor, ext_more)) >
-                    snap.dxgi_budget_bytes) {
-                return false;
-            }
-            if (snap.cuda_free_bytes < ext_more + std::min<uint64_t>(hard_floor, uint64_t(64) << 20)) {
-                return false;
-            }
+        const size_t from_vpool = std::min(vpool_bytes(), more);
+        const size_t ext_more = more - from_vpool;
+        if (!can_cover_kv_hard_floor(cfg, snap, dec, ext_more)) {
+            return false;
         }
         return true;
     }
@@ -2239,7 +2232,10 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
             snap = query_vram_snapshot(more, /*force=*/true);
             dec = evaluate_vram_budget(cfg, snap);
         }
-        if (stage_lent_ && dec.action == VramPressureAction::ShrinkAndFree) {
+        size_t held_after = arena_.mapped + other_rows();
+        for (const Kv& k : kv_) held_after += k.mapped;
+        for (const Kv& k : kv_lazy_) held_after += k.mapped;
+        if (stage_lent_ && (held_after + more > budget_ || dec.action == VramPressureAction::ShrinkAndFree)) {
             if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
             sync_st("the expert staging buffer");
             drop_ring_next();
@@ -2265,16 +2261,8 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
         for (const Kv& k : kv_) held_now += k.mapped;
         if (held_now + more > stage_pool_bytes_) return false;
     }
-    if (!dec.can_cover_need) {
-        const uint64_t hard_floor = std::min<uint64_t>(dec.effective_margin_bytes, uint64_t(256) << 20);
-        if (!cfg.ignore_dxgi_budget && snap.dxgi_valid &&
-            vram_saturating_add(snap.dxgi_usage_bytes, vram_saturating_add(hard_floor, more)) >
-                snap.dxgi_budget_bytes) {
-            return false;
-        }
-        if (snap.cuda_free_bytes < more + std::min<uint64_t>(hard_floor, uint64_t(64) << 20)) {
-            return false;
-        }
+    if (!can_cover_kv_hard_floor(cfg, snap, dec, more)) {
+        return false;
     }
     return true;
 }
