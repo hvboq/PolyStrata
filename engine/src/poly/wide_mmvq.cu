@@ -1125,7 +1125,7 @@ bool enabled() noexcept {
 #else
     static const bool env_on = [] {
         const char* v = std::getenv("STRATA_POLY_WIDE_MMA");
-        return !(v != nullptr && v[0] == '0');
+        return v != nullptr && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
     }();
     return env_on;
 #endif
