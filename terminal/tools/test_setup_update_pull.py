@@ -234,6 +234,73 @@ class UpdatePull(unittest.TestCase):
         self.assertIsNone(rc)
         self.assertEqual(out, "")
 
+    def test_release_tag_up_to_date_continues_update(self):
+        """#797: a clone checked out on the latest stable PolyStrata release tag updates engine/settings cleanly."""
+        git(self.origin, "tag", "v0.2.20-poly.15")
+        (self.origin / "setup.py").write_text("# v2\n", encoding="utf-8")
+        git(self.origin, "commit", "-q", "-am", "v2")
+        git(self.origin, "tag", "v0.2.20-poly.16-rc.1")
+        git(self.clone, "fetch", "-q", "--tags")
+        git(self.clone, "checkout", "-q", "v0.2.20-poly.15")
+        rc, call, out = self.update(self.clone, self.clone / "setup.py")
+        self.assertIsNone(rc)
+        call.assert_not_called()
+        self.assertIn("PolyStrata is up to date (v0.2.20-poly.15).", out)
+        self.assertEqual((self.clone / "setup.py").read_text(encoding="utf-8"), "# v1\n")
+
+    def test_release_tag_advances_to_newer_release_and_skips_rc(self):
+        """#797: detached on v0.2.20-poly.15 advances to newer v0.2.20-poly.16 while ignoring -rc prereleases."""
+        git(self.origin, "tag", "v0.2.20-poly.15")
+        (self.origin / "setup.py").write_text("# poly16\n", encoding="utf-8")
+        git(self.origin, "commit", "-q", "-am", "poly16")
+        git(self.origin, "tag", "v0.2.20-poly.16")
+        (self.origin / "setup.py").write_text("# poly17-rc1\n", encoding="utf-8")
+        git(self.origin, "commit", "-q", "-am", "poly17-rc1")
+        git(self.origin, "tag", "v0.2.20-poly.17-rc.1")
+        git(self.clone, "fetch", "-q", "--tags")
+        git(self.clone, "checkout", "-q", "v0.2.20-poly.15")
+        rc, call, out = self.update(self.clone, self.clone / "setup.py")
+        self.assertEqual(rc, 0)
+        self.assertIn("Switched to PolyStrata v0.2.20-poly.16", out)
+        self.assertEqual((self.clone / "setup.py").read_text(encoding="utf-8"), "# poly16\n")
+        self.assertEqual(setup.checked_out_release_tag(GIT, self.clone), "v0.2.20-poly.16")
+        argv, kw = call.call_args
+        self.assertEqual(argv[0][1:], [str((self.clone / "setup.py").resolve()), "--update", "--yes"])
+        self.assertEqual(kw["env"][setup.PULLED_ENV], "1")
+
+    def test_update_release_flag_switches_from_main_and_guards_dirty_tree(self):
+        """#797: `--update --release` switches from main to latest release tag and refuses dirty tracked files."""
+        git(self.origin, "tag", "v0.2.20-poly.15")
+        (self.origin / "setup.py").write_text("# ahead\n", encoding="utf-8")
+        git(self.origin, "commit", "-q", "-am", "ahead")
+        git(self.clone, "pull", "-q", "--ff-only")
+        git(self.clone, "fetch", "-q", "--tags")
+
+        # Dirty tracked file must stop cleanly without switching.
+        (self.clone / "setup.py").write_text("# local edit\n", encoding="utf-8")
+        out = io.StringIO()
+        with mock.patch.object(setup, "ROOT", self.clone), mock.patch.object(setup, "__file__", str(self.clone / "setup.py")), \
+                mock.patch.object(setup, "CONTROL", False), mock.patch.dict(os.environ, {"LC_ALL": "C", "LANGUAGE": "C"}, clear=False), \
+                mock.patch.object(setup.subprocess, "call", return_value=0) as call, contextlib.redirect_stdout(out):
+            os.environ.pop(setup.PULLED_ENV, None)
+            rc_dirty = setup.update_pull(["--update", "--release"])
+        self.assertEqual(rc_dirty, 1)
+        call.assert_not_called()
+        self.assertIn("local changes to tracked files", out.getvalue())
+
+        # Clean clone switches cleanly to v0.2.20-poly.15 and re-execs with PULLED_ENV=1.
+        git(self.clone, "checkout", "-q", "--", "setup.py")
+        out2 = io.StringIO()
+        with mock.patch.object(setup, "ROOT", self.clone), mock.patch.object(setup, "__file__", str(self.clone / "setup.py")), \
+                mock.patch.object(setup, "CONTROL", False), mock.patch.dict(os.environ, {"LC_ALL": "C", "LANGUAGE": "C"}, clear=False), \
+                mock.patch.object(setup.subprocess, "call", return_value=0) as call2, contextlib.redirect_stdout(out2):
+            os.environ.pop(setup.PULLED_ENV, None)
+            rc_ok = setup.update_pull(["--update", "--release"])
+        self.assertEqual(rc_ok, 0)
+        self.assertIn("Switched to PolyStrata v0.2.20-poly.15", out2.getvalue())
+        self.assertEqual((self.clone / "setup.py").read_text(encoding="utf-8"), "# v1\n")
+        self.assertEqual(call2.call_args[1]["env"][setup.PULLED_ENV], "1")
+
 
 class MainPullsFirst(unittest.TestCase):
     def test_main_runs_the_pull_before_anything_else_on_update(self):

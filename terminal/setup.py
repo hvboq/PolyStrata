@@ -9493,6 +9493,70 @@ def detached_head(git: str, repo: Path) -> bool:
     return r.returncode == 1
 
 
+POLY_RELEASE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-poly\.(\d+)$")
+
+
+def poly_release_tag_key(tag: str) -> tuple[int, int, int, int] | None:
+    """Sortable version key for stable PolyStrata release tags (e.g. `v0.2.20-poly.15`), skipping `-rc.*`."""
+    m = POLY_RELEASE_TAG_RE.fullmatch(tag.strip())
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))) if m else None
+
+
+def checked_out_release_tag(git: str, repo: Path) -> str | None:
+    """#797: highest stable PolyStrata release tag pointing at HEAD, or None."""
+    tags = [t for t in git_out(git, repo, "tag", "--points-at", "HEAD").splitlines()
+            if poly_release_tag_key(t) is not None]
+    return max(tags, key=lambda t: poly_release_tag_key(t)) if tags else None
+
+
+def latest_local_release_tag(git: str, repo: Path) -> str | None:
+    """#797: highest stable PolyStrata release tag in `repo`, ignoring `-rc.*` prereleases."""
+    tags = [t for t in git_out(git, repo, "tag", "-l", "v*-poly.*").splitlines()
+            if poly_release_tag_key(t) is not None]
+    return max(tags, key=lambda t: poly_release_tag_key(t)) if tags else None
+
+
+def update_to_release_tag(git: str, repo: Path, argv: list, current_tag: str | None) -> int | None:
+    """#797: advance a release-tag checkout to the latest release tag (or switch to one under `--update --release`)
+    so users told to `git checkout <release>` are not trapped by detached_head() on the next UPDATE.bat run."""
+    say("  Checking for the newest PolyStrata release (git fetch --tags) ...")
+    rf = subprocess.run([git, "-C", str(repo), "fetch", "-q", "--tags"], capture_output=True, text=True,
+                        encoding="utf-8", errors="replace")
+    if rf.returncode != 0:
+        for line in ((rf.stdout or "") + (rf.stderr or "")).splitlines():
+            if line.strip():
+                say("  " + line.rstrip())
+        return 1
+    target = latest_local_release_tag(git, repo)
+    if not target:
+        say("  No release tag was found here. Nothing was updated.")
+        return 1
+    before = git_out(git, repo, "rev-parse", "HEAD")
+    target_sha = git_out(git, repo, "rev-parse", f"refs/tags/{target}^{{commit}}")
+    if before and target_sha and before == target_sha and current_tag is not None:
+        say(f"  PolyStrata is up to date ({target}).")
+        return None
+    if git_out(git, repo, "status", "--porcelain", "--untracked-files=no"):
+        say()
+        say("  You have local changes to tracked files here, so nothing was switched.")
+        say('  "git status" lists them.')
+        return 1
+    rc = subprocess.run([git, "-C", str(repo), "checkout", "-q", f"refs/tags/{target}"], capture_output=True,
+                        text=True, encoding="utf-8", errors="replace")
+    if rc.returncode != 0:
+        for line in ((rc.stdout or "") + (rc.stderr or "")).splitlines():
+            if line.strip():
+                say("  " + line.rstrip())
+        return 1
+    if before and target_sha and before == target_sha:
+        say(f"  Switched to PolyStrata {target}.")
+        return None
+    say(f"  Switched to PolyStrata {target}" + pull_summary(git, repo, before) + ".")
+    here = Path(__file__).resolve()
+    new = here if here.is_file() else repo / "terminal" / "setup.py"
+    return subprocess.call([sys.executable, str(new), *argv], cwd=str(new.parent), env={**os.environ, PULLED_ENV: "1"})
+
+
 def pull_onto_new_history(git: str, repo: Path) -> int:
     """`git pull --ff-only` failed. A clone made before the history was rewritten on 2026-10-06 (#1276) has no commit in common with
     origin/main: it is moved to the new history when nothing tracked was changed, its old commits kept in a backup branch.  Any other
@@ -9571,7 +9635,12 @@ def update_pull(argv: list) -> int | None:
             + ("winget install Git.Git" if WIN else "sudo apt install git") + ") or run")
         say(f'  "git pull" here yourself, then run {"START-HERE.bat --update" if WIN else "./setup.sh --update"} again.')
         return 1
+    if "--release" in argv:
+        return update_to_release_tag(git, repo, argv, checked_out_release_tag(git, repo))
     if detached_head(git, repo):
+        rel_tag = checked_out_release_tag(git, repo)
+        if rel_tag is not None:
+            return update_to_release_tag(git, repo, argv, rel_tag)
         say()
         say("  This folder is on a fixed release, not a branch: run  git checkout main  here, then the update again")
         say(f"  ({'START-HERE.bat --update' if WIN else './setup.sh --update'}). Nothing was updated.")
@@ -10828,6 +10897,7 @@ def poly_prebuilt_miss_note(base: str, err: BaseException) -> None:
         say("  To use the ready-made engine instead of compiling locally, switch to that release and re-run setup:")
         say(f"    git checkout {tag}")
         say(f"    {run_cmd}")
+        say(f"  (Or switch automatically with:  {run_cmd} --update --release)")
     else:
         say("  This checkout has engine changes newer than the latest release.")
         say("  To use the ready-made engine instead of compiling locally, check out the latest release tag")
@@ -14130,6 +14200,9 @@ def main() -> int:
     ap.add_argument("--update", action="store_true",
                     help="update the installed engine, Python packages and model settings as a start would, without "
                          "starting the model; in a git clone it gets the newest code first (git pull)")
+    ap.add_argument("--release", action="store_true",
+                    help="with --update: switch a git clone to the latest release tag (which has ready-made engines) "
+                         "instead of pulling the branch")
     ap.add_argument("--rollback-engine", action="store_true",
                     help="put back the engine an update replaced (kept in engine/.previous), and keep the current one there")
     ap.add_argument("--build", action="store_true", help="compile the engine instead of using the ready-made one")
