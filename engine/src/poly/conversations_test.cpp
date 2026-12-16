@@ -3382,6 +3382,130 @@ void async_shared_prefix_disk_writer() {
         std::ifstream in(f1, std::ios::binary);
         std::vector<uint8_t> async_bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         check(async_bytes == sync_bytes, "async writer output is byte-for-byte identical to sync save_prefix()");
+
+        // 3. Multi-piece & split-segment s.rows regression (#710): when at > piece_rows OR s.rows holds
+        //    multiple plane-major segments, capture_prefix_snapshot() must fall back to copied_rows so
+        //    disk hydration restores exact plane-major chunks (matching save_prefix() byte-for-byte).
+        auto verify_disk_roundtrip = [&](const std::vector<int32_t>& prompt, int64_t at, size_t piece,
+                                         const char* fname, const char* label) {
+            std::vector<uint8_t> expected_bytes;
+            {
+                TestHasher h;
+                auto put = [&](const void* d, size_t n) {
+                    const auto* b = static_cast<const uint8_t*>(d);
+                    expected_bytes.insert(expected_bytes.end(), b, b + n);
+                    h.update(d, n);
+                    return true;
+                };
+                check(put(Writer::kMagic, sizeof(Writer::kMagic)) && put(&binds, sizeof(binds)), "roundtrip sync hdr");
+                check(kept.save_prefix(at, piece, put), "roundtrip sync save_prefix");
+                const uint64_t dig = h.digest();
+                const auto* db = reinterpret_cast<const uint8_t*>(&dig);
+                expected_bytes.insert(expected_bytes.end(), db, db + sizeof(dig));
+            }
+
+            Conversations<Fake>::PrefixDiskSnapshot snap;
+            check(kept.capture_prefix_snapshot(at, piece, snap) && snap.valid(),
+                  "roundtrip capture_prefix_snapshot succeeds");
+            check(snap.row_slices.empty() && !snap.copied_rows.empty(),
+                  "mismatched s.rows falls back to per-piece copied_rows");
+
+            const fs::path fpath = tmp / fname;
+            {
+                Writer writer(/*max_pending=*/2, /*log=*/nullptr);
+                Writer::Job j;
+                j.key = {binds, (uint64_t) std::hash<std::string>{}(fname)};
+                j.at = at;
+                j.max_context = Fake::ctx;
+                j.piece_bytes = piece;
+                j.free_floor_mib = 0;
+                j.max_slots = 8;
+                j.dir = tmp;
+                j.fname = fname;
+                j.final_path = fpath;
+                j.final_utf8 = fpath.string();
+                j.payload.head = {snap.head.row_bytes, snap.head.state_bytes, snap.head.tokens,
+                                  snap.head.prompt,    snap.head.marks,       snap.head.piece_rows};
+                j.payload.body_bytes = snap.body_bytes;
+                j.payload.tokens = std::move(snap.tokens);
+                for (auto& m : snap.marks) j.payload.marks.push_back({m.pos, std::move(m.blob)});
+                j.payload.copied_rows = std::move(snap.copied_rows);
+                check(writer.enqueue(std::move(j)) == Writer::EnqueueResult::queued, "roundtrip enqueue");
+                writer.flush();
+                check(writer.stats().written == 1 && writer.stats().errors == 0, "roundtrip write ok");
+            }
+
+            std::ifstream fin(fpath, std::ios::binary);
+            std::vector<uint8_t> got_bytes((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
+            fin.close();
+            check(got_bytes == expected_bytes, label);
+
+            Fake fresh_e;
+            CacheOptions fo = o;
+            fo.load_disk_prefix = [binds](const std::string& p_str,
+                                          const strata::poly::PrefixStreamLoader& load) {
+                std::ifstream rf(p_str, std::ios::binary);
+                if (!rf.is_open()) return strata::poly::DiskPrefixLoad::corrupt;
+                std::error_code sz_ec;
+                const uint64_t total = fs::file_size(p_str, sz_ec);
+                if (sz_ec || total < Writer::kFrameBytes) return strata::poly::DiskPrefixLoad::corrupt;
+                TestHasher h;
+                auto get = [&](void* dst, size_t n) {
+                    rf.read(static_cast<char*>(dst), (std::streamsize) n);
+                    if ((size_t) rf.gcount() != n) return false;
+                    h.update(dst, n);
+                    return true;
+                };
+                char magic[8] = {};
+                uint64_t bnd = 0;
+                if (!get(magic, 8) || std::memcmp(magic, Writer::kMagic, 8) != 0 || !get(&bnd, 8) || bnd != binds)
+                    return strata::poly::DiskPrefixLoad::corrupt;
+                const auto r = load(total - Writer::kFrameBytes, Fake::ctx, 65536, get);
+                uint64_t want_dig = 0;
+                rf.read(reinterpret_cast<char*>(&want_dig), 8);
+                return (r == strata::poly::Restored::ok && (size_t) rf.gcount() == 8 && want_dig == h.digest())
+                           ? strata::poly::DiskPrefixLoad::ok
+                           : strata::poly::DiskPrefixLoad::corrupt;
+            };
+            Conversations<Fake> fresh_kept(fresh_e, fo);
+            std::vector<int32_t> pfx(prompt.begin(), prompt.begin() + (std::ptrdiff_t) at);
+            check(fresh_kept.register_disk_auto_prefix(pfx, fpath.string(), (size_t) at * 16 + 3 * 8),
+                  "roundtrip register_disk_auto_prefix");
+            std::vector<int32_t> q = pfx;
+            q.push_back(7777);
+            check(fresh_kept.resume(q) == at, "roundtrip resume restores exact prefix length");
+            check(fresh_e.holds(pfx), "roundtrip hydrated engine holds exact plane-major KV rows and state");
+        };
+
+        // 3a. Single 192-row s.rows blob with piece = 1024 (piece_rows = 64 -> 3 chunks)
+        feed(p1, 192);
+        verify_disk_roundtrip(p1, 192, 1024, "prefix-multipiece-192.bin",
+                              "multi-piece capture matches sync save_prefix() byte-for-byte");
+
+        // 3b. Split-segment s.rows ([0..128) then [128..192)) with piece = 65536 (piece_rows = 4096)
+        std::vector<int32_t> p_split = make_prompt(1700, 256);
+        {
+            std::vector<int32_t> p_split_a(p_split.begin(), p_split.begin() + 128);
+            for (int i = 0; i < 32; ++i) p_split_a.push_back(9000 + i);
+            feed(p_split_a, 128);
+
+            const int64_t n = (int64_t) p_split.size();
+            const int64_t from = kept.resume(p_split);
+            check(from == 128, "split test resumes at 128");
+            kept.prefix_at(192);
+            for (int64_t i = from; i < n;) {
+                const bool last = i == n - 1;
+                const int64_t m = last ? 1 : kept.until_checkpoint(i, n - 1 - i);
+                kept.before(i, last);
+                e.eval(p_split.data() + i, m);
+                kept.read(p_split.data() + i, m);
+                i += m;
+            }
+            kept.prompt_was(n);
+            check(kept.pin_auto_prefix(192) == strata::poly::Restored::ok, "split test pin 192");
+        }
+        verify_disk_roundtrip(p_split, 192, 65536, "prefix-splitseg-192.bin",
+                              "split-segment s.rows capture matches sync save_prefix() byte-for-byte");
     }
 
     fs::remove_all(tmp, ec);
