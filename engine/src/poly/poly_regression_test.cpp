@@ -114,6 +114,23 @@ struct WarmPinTestAccess {
 }
 #endif
 
+namespace strata::poly {
+struct ExpertSwapsInitTestAccess {
+    static bool guards_unresolved(Engine& engine) {
+        if (engine.swap_ || engine.cached_ <= 0 || engine.n_swap_ != 0) return false;
+        const int saved = engine.opt_.expert_swaps;
+        engine.opt_.expert_swaps = -1;
+        engine.start_swaps();
+        const bool unresolved_ok = !engine.swap_ && engine.n_swap_ == 0 && engine.opt_.expert_swaps == -1;
+        engine.opt_.expert_swaps = 0;
+        engine.start_swaps();
+        const bool zero_ok = !engine.swap_ && engine.n_swap_ == 0 && engine.opt_.expert_swaps == 0;
+        engine.opt_.expert_swaps = saved;
+        return unresolved_ok && zero_ok;
+    }
+};
+}
+
 namespace {
 
 using namespace strata::poly;
@@ -5693,6 +5710,32 @@ int main() {
                    "#573-B: CUDA_LAUNCH_BLOCKING=1 auto-disables GPU doorbell without deadlocking eval()");
             expect(StageNextTestAccess::test_host_min_free_and_shrink_idempotent(*eng, kExpectedFloor),
                    "#800: Options::host_min_free_bytes propagates and shrink_host_ram(SIZE_MAX) skips mirror & is idempotent");
+        }
+    }
+
+    // 21. #816 regression: start_swaps() must skip allocation while opt_.expert_swaps == -1 is unresolved (auto)
+    //     or 0, rather than throwing std::bad_array_new_length from make_unique<Swap[]>((size_t)-1).
+    {
+        const fs::path ink_path = tmp.path / "inkling2_nonzero_iq3s.gguf";
+        if (fs::exists(ink_path)) {
+            bool swaps_guard_ok = false;
+            try {
+                Options o;
+                o.model = ink_path.string();
+                o.max_context = 128;
+                o.prompt_batch = 128;
+                o.graphs = false;
+                o.kv_grow = false;
+                o.draft = false;
+                o.expert_swaps = 0;
+                o.threads = 2;
+                o.kv_format = default_kv;
+                auto eng = Engine::open(o);
+                swaps_guard_ok = ExpertSwapsInitTestAccess::guards_unresolved(*eng);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  #816 expert_swaps guard test threw: %s\n", e.what());
+            }
+            expect(swaps_guard_ok, "#816: start_swaps() safely no-ops when opt_.expert_swaps is -1 (unresolved) or 0");
         }
     }
 

@@ -2689,6 +2689,7 @@ protected:
     int warm_half_ = 0, warm_trades_ = 0;   ///< zero keeps the model defaults
     void init_warm_swaps();
     friend struct WarmPinTestAccess;
+    friend struct ExpertSwapsInitTestAccess;
     std::thread follower_;
     static constexpr int kSwapPins = 2;
     uint8_t* swap_pin_[kSwapPins] = {};   ///< the follower's pinned buffers (follow_loop())
