@@ -10376,6 +10376,14 @@ void Engine::load(const Options& o) {
         else if (std::strcmp(v, "0") == 0) opt_.swap_adaptive = false;
     }
     stage_uncached_env_ = parse_stage_uncached_env(std::getenv("STRATA_POLY_STAGE_UNCACHED"));
+    cold_expert_prefetch_ = opt_.cold_expert_prefetch;
+    if (!cold_expert_prefetch_) {
+        if (const char* raw = std::getenv("STRATA_POLY_COLD_EXPERT_PREFETCH"); raw && *raw) {
+            std::string s(raw);
+            for (char& c : s) c = (char) std::tolower((unsigned char) c);
+            if (s == "1" || s == "true" || s == "yes" || s == "on") cold_expert_prefetch_ = true;
+        }
+    }
 #if defined(STRATA_GPU_METAL)
     metal_detail::metal_autotune_validate_env();
     metal_detail::log_metal_hw_topo();
@@ -17008,20 +17016,6 @@ void Engine::wddm_wait_with_kick(std::mutex& m, std::condition_variable& cv, con
     std::unique_lock<std::mutex> lk(m);
     cv.wait(lk, [&] { return done.load(std::memory_order_acquire); });
 #endif
-}
-
-bool Engine::cold_expert_prefetch() const {
-    if (opt_.cold_expert_prefetch) return true;
-    static const int env_mode = [] {
-        const char* raw = std::getenv("STRATA_POLY_COLD_EXPERT_PREFETCH");
-        if (!raw || !*raw) return -1;
-        std::string s(raw);
-        for (char& c : s) c = (char) std::tolower((unsigned char) c);
-        if (s == "1" || s == "true" || s == "yes" || s == "on") return 1;
-        if (s == "0" || s == "false" || s == "no" || s == "off") return 0;
-        return -1;
-    }();
-    return env_mode == 1;
 }
 
 void Engine::maybe_prefetch_cpu_experts(const Layer& L, const CpuExpert* host, int n_host) const {

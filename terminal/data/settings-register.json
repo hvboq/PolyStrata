@@ -39720,19 +39720,18 @@
   {
    "name": "STRATA_POLY_COLD_EXPERT_PREFETCH",
    "backends": [
-    "cuda-hip",
-    "metal"
+    "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 14489,
+     "line": 10381,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
